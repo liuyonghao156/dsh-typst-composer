@@ -78,7 +78,7 @@ var typstComposer = (() => {
     empty: ["将来源页拖到这里，或点击 + 插入文字页。", "Drop slides here, or use + to insert a text slide."],
     insertText: ["在第 {n} 个位置插入文字页", "Insert a text slide at position {n}"],
     textPage: ["第 {n} 页文字", "Text for slide {n}"],
-    textHint: ["输入文字，或留作空白页", "Enter text or leave this slide blank"],
+    textHint: ["输入文字或 Typst 公式，如 $x^2$；留空可创建空白页", "Enter text or a Typst formula such as $x^2$, or leave blank"],
     add: ["添加", "Add"],
     remove: ["移除", "Remove"],
     up: ["上移", "Move up"],

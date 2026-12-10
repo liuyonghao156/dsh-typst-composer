@@ -152,7 +152,7 @@ export function apply(ctx) {
       action: { type: 'string', enum: ['load', 'browse', 'import', 'deck', 'save', 'generate', 'jobs', 'models'] },
       dir: { type: 'string' }, entry: { type: 'string' }, root: { type: 'string' }, sourceId: { type: 'string' },
       revision: { oneOf: [{ type: 'integer' }, { type: 'string' }], description: 'Draft revision for save/generate or source hash for deck.' },
-      draft: { type: 'object', description: 'Draft as returned by load. In draft.items, insert {id, kind:"text", text} at any index for a new editable slide of literal text. Use a unique id and retain existing source slide references.' },
+      draft: { type: 'object', description: 'Draft as returned by load. In draft.items, insert {id, kind:"text", text} at any index for an editable slide of Typst markup (for example, $x^2$). Keep the author’s original string, use a unique id, and retain existing source slide references.' },
       requestId: { type: 'string', description: 'Unique generation request id, reused for a retry.' }
     } },
     async execute(args, exec) {

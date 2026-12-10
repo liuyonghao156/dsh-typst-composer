@@ -1,283 +1,430 @@
 'use strict'
 
-// This file is also copied verbatim to a job as its independent CLI verifier.
+// Copied verbatim to each job as verify.cjs. Uses only Node and local CLI tools.
 const fs = require('node:fs/promises')
+const { createReadStream } = require('node:fs')
 const path = require('node:path')
+const os = require('node:os')
 const crypto = require('node:crypto')
-const zlib = require('node:zlib')
 const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 const exec = promisify(execFile)
+const MiB = 1024 * 1024
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex')
+const digest = value => sha(JSON.stringify(value))
+const HEX = /^[a-f0-9]{64}$/
+const RECEIPT = 'verification-latest.json'
 
-async function input(output, rel, limit = 64 * 1024 * 1024) {
+function relative(rel) {
   if (typeof rel !== 'string' || /[\\:\x00-\x1f]/.test(rel) || rel.split('/').some(x => !x || x === '.' || x === '..')) throw new Error(`Invalid job path: ${rel}`)
-  const file = path.join(output, rel)
+  return rel
+}
+
+async function checkedFile(root, rel, limit) {
+  const file = path.join(root, relative(rel))
   const stat = await fs.lstat(file)
   if (!stat.isFile() || stat.size > limit || await fs.realpath(file) !== file) throw new Error(`Invalid job file: ${rel}`)
-  return fs.readFile(file)
+  return file
 }
 
-async function typst(args, cwd) {
-  const bins = process.platform === 'darwin' ? ['typst', '/opt/homebrew/bin/typst', '/usr/local/bin/typst'] : ['typst']
-  for (const bin of bins) {
-    try { return await exec(bin, args, { cwd, timeout: 180000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }) }
-    catch (e) { if (e.code !== 'ENOENT') throw new Error((e.stderr || e.message).slice(-12000)) }
+async function input(root, rel, limit = 64 * MiB) {
+  return fs.readFile(await checkedFile(root, rel, limit))
+}
+
+async function hashFile(root, rel, limit = 64 * MiB) {
+  const hash = crypto.createHash('sha256')
+  for await (const bytes of createReadStream(await checkedFile(root, rel, limit))) hash.update(bytes)
+  return hash.digest('hex')
+}
+
+async function publishJson(job, destination, obj) {
+  const tmp = path.join(job.output, job.build, `publish-${crypto.randomUUID()}.json`)
+  await fs.writeFile(tmp, JSON.stringify(obj) + '\n', { flag: 'wx' })
+  await fs.rename(tmp, path.join(job.output, relative(destination)))
+}
+
+async function typstBin(output) {
+  for (const bin of process.platform === 'darwin' ? ['typst', '/opt/homebrew/bin/typst', '/usr/local/bin/typst'] : ['typst']) {
+    try { return { bin, engine: (await exec(bin, ['--version'], { cwd: output, timeout: 15000 })).stdout.trim() } }
+    catch (err) { if (err.code !== 'ENOENT') throw err }
   }
-  throw new Error('Typst CLI is unavailable. Install the engine version recorded in manifest.json.')
+  throw new Error('Could not find Typst. Use the CLI version recorded in manifest.json.')
 }
 
-// Typst's RGB/RGBA 8-bit PNGs use the five standard adaptive row filters.
-function pixels(png) {
-  const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
-  const channels = ({ 2: 3, 6: 4 })[png[25]], compressed = []
-  if (!channels || png[24] !== 8 || png[28] !== 0 || width * height > 16000000) throw new Error('Unsupported comparison raster format or size')
-  for (let p = 8; p + 12 <= png.length;) {
-    const n = png.readUInt32BE(p)
-    if (png.toString('ascii', p + 4, p + 8) === 'IDAT') compressed.push(png.subarray(p + 8, p + 8 + n))
-    p += n + 12
+async function runTypst(job, command, args, root = '.', packages = 'packages') {
+  const options = ['--root', root, '--package-path', packages, '--package-cache-path', `${job.build}/package-cache`, '--diagnostic-format', 'short']
+  try {
+    return await exec(job.bin, [command, ...options, ...args], { cwd: job.output, timeout: 180000, maxBuffer: 8 * MiB, windowsHide: true })
+  } catch (err) {
+    throw new Error(`Typst ${command} failed${err.killed ? ' (timed out)' : ''}: ${String(err.stderr || err.message).trim().slice(0, 12000)}`)
   }
-  const stride = width * channels, raw = zlib.inflateSync(Buffer.concat(compressed), { maxOutputLength: (stride + 1) * height })
-  if (raw.length !== (stride + 1) * height) throw new Error('Incomplete comparison raster')
-  const decoded = Buffer.alloc(stride * height)
-  for (let y = 0, src = 0, dst = 0; y < height; y++) {
-    const filter = raw[src++]
-    if (filter > 4) throw new Error('Unknown PNG filter')
-    for (let x = 0; x < stride; x++, dst++, src++) {
-      const left = x >= channels ? decoded[dst - channels] : 0
-      const above = y ? decoded[dst - stride] : 0
-      let prediction = 0
-      if (filter === 1) prediction = left
-      if (filter === 2) prediction = above
-      if (filter === 3) prediction = (left + above) >>> 1
-      if (filter === 4) {
-        const diagonal = y && x >= channels ? decoded[dst - stride - channels] : 0
-        const p = left + above - diagonal, a = Math.abs(p - left), b = Math.abs(p - above), c = Math.abs(p - diagonal)
-        prediction = a <= b && a <= c ? left : b <= c ? above : diagonal
-      }
-      decoded[dst] = raw[src] + prediction
-    }
-  }
-  return { width, height, channels, decoded }
 }
 
-function compareRaster(a, b) {
-  if (a.equals(b)) return { match: true, method: 'raster', changedPixels: 0 }
-  const ref = pixels(a), act = pixels(b)
-  if (ref.width !== act.width || ref.height !== act.height) return { match: false, reason: 'raster-size', expectedSize: [ref.width, ref.height], actualSize: [act.width, act.height] }
-  let changed = 0, x0 = ref.width, x1 = -1, y0 = ref.height, y1 = -1
-  for (let i = 0; i < ref.width * ref.height; i++) {
-    let differs = false
-    for (let c = 0; c < 4; c++) {
-      const a = c < ref.channels ? ref.decoded[i * ref.channels + c] : 255
-      const b = c < act.channels ? act.decoded[i * act.channels + c] : 255
-      if (a !== b) { differs = true; break }
-    }
-    if (!differs) continue
-    const x = i % ref.width, y = Math.floor(i / ref.width)
-    x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); changed++
-  }
-  return { match: changed === 0, method: 'raster', changedPixels: changed, size: [ref.width, ref.height], bounds: changed ? [x0, y0, x1, y1] : null }
+function depsOf(stdout) {
+  const files = JSON.parse(stdout).inputs
+  if (!Array.isArray(files) || files.some(x => typeof x !== 'string')) throw new Error('Invalid Typst --deps output')
+  return files
 }
 
-function geometry(bytes) {
-  const tag = bytes.toString('utf8', 0, 8192).match(/<svg\b[^>]*>/)?.[0] || ''
-  return ['width', 'height', 'viewBox'].map(k => tag.match(new RegExp(`\\b${k}="([^"]+)"`))?.[1] || '').join('|')
-}
-
-// Query the labeled, laid-out raw body itself. Comparing inside Typst keeps long
-// paragraphs out of the query output and includes exact whitespace and line ends.
-async function textRanges(output, build, items, composition) {
-  const checks = items.filter(item => item.kind === 'text')
-  if (!checks.length) return new Map()
-  const indices = checks.map(item => item.index)
-  if (indices.some(i => !Number.isSafeInteger(i) || i < 1 || i > items.length)) throw new Error('Invalid text item index')
-  const query = `#include "/main.typ"
-#context {
-  let items = json("/composition.json").draft.items
-  let results = (${indices.join(',')},).map(i => {
-    let bodies = query(label("composer-text-" + str(i)))
-    let ends = query(label("composer-end-" + str(i)))
-    let body = bodies.at(0, default: none)
-    (index: i, literal: bodies.len() == 1 and body.func() == raw and body.text == items.at(i - 1).text,
-     first: if body != none { body.location().page() }, last: if ends.len() == 1 { ends.first().location().page() })
-  })
-  [#metadata(results)<composer-verification-text>]
+const pdfKitScript = String.raw`ObjC.import('PDFKit'); function run(a) {
+  const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0]));
+  const n = Number(d.pageCount); if (!(n > 0)) throw Error('Unreadable PDF or empty page tree');
+  const indices = a[1] ? a[1].split(',').map(v => Number(v) - 1) : Array.from({length:n}, (_,i) => i);
+  return JSON.stringify(indices.map(i => {
+    if (!(i >= 0 && i < n)) throw Error('Requested page ' + (i + 1) + ' outside the PDF (' + n + ' pages)');
+    const p = d.pageAtIndex(i), box = p.boundsForBox(0), text = ObjC.unwrap(p.string) || '';
+    const lines = text.trim().split(/\r\n?|\n/);
+    const margins = [lines[0], lines[lines.length - 1]].map((line, edge) => {
+      line = line.trim();
+      if (!/^(?:page\s+)?\d+(?:\s*(?:\/|of)\s*\d+)?$/i.test(line)) return null;
+      const pos = edge ? text.lastIndexOf(line) : text.indexOf(line);
+      const bounds = p.selectionForRange($.NSMakeRange(pos, line.length)).boundsForPage(p);
+      const y = (bounds.origin.y - box.origin.y + bounds.size.height / 2) / box.size.height;
+      return y < 0.05 ? 'bottom' : y > 0.95 ? 'top' : null;
+    });
+    return {text, margins, size:[box.size.width,box.size.height]};
+  }));
 }`
-  const file = `${build}/query-text.typ`
-  await fs.writeFile(path.join(output, file), query, { flag: 'wx' })
-  const { stdout } = await typst(['query', '--root', '.', '--package-path', 'packages', '--package-cache-path', `${build}/cache`, file, '<composer-verification-text>', '--field', 'value', '--one'], output)
-  const ranges = new Map(JSON.parse(stdout).map(row => [row.index, row]))
-  for (const item of checks) {
-    const frozen = composition?.draft?.items[item.index - 1]
-    if (frozen?.kind !== 'text' || frozen.id !== item.compositionItemId || typeof frozen.text !== 'string' || !ranges.has(item.index)) throw new Error(`Missing frozen text for item ${item.index}`)
+
+async function extractPdf(file, required, numbers) {
+  const methods = required ? [required] : process.platform === 'darwin' ? ['PDFKit', 'pdftotext'] : ['pdftotext']
+  const failures = []
+  for (const method of methods) {
+    try {
+      const opts = { timeout: 120000, maxBuffer: 64 * MiB, windowsHide: true }
+      let pages
+      if (method === 'PDFKit') {
+        const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', pdfKitScript, file, numbers?.join(',') || ''], opts)
+        pages = JSON.parse(stdout)
+        if (!Array.isArray(pages) || !pages.length || pages.some(p => typeof p.text !== 'string' || !p.size?.every(Number.isFinite))) throw new Error('Invalid PDFKit output')
+      } else {
+        const { stdout } = await exec('pdftotext', ['-raw', '-enc', 'UTF-8', file, '-'], opts)
+        const chunks = stdout.split('\f')
+        if (chunks.length < 2 || chunks.pop() !== '') throw new Error('Missing physical-page delimiters in pdftotext output')
+        if (numbers?.some(n => n > chunks.length)) throw new Error(`Original physical page outside the ${chunks.length}-page PDF`)
+        pages = (numbers ? numbers.map(n => chunks[n - 1]) : chunks).map(text => ({ text })) // empty pages retain their positions
+      }
+      return { method, pages }
+    } catch (err) { failures.push(`${method}: ${String(err.stderr || err.message).trim().slice(0, 400)}`) }
   }
-  return ranges
+  throw new Error(`Cannot extract per-page PDF text. Supply working ${methods.join(' or ')}. ${failures.join(' | ')}`)
 }
 
-// Prefer text from the actual final PDF when the local system can extract it.
-// Layout can introduce wrapping, ligatures or soft breaks. The separate raw
-// check above holds every original space and newline to exact equality.
-async function pdfPageText(pdf) {
-  const options = { timeout: 60000, maxBuffer: 32 * 1024 * 1024 }
-  try {
-    const { stdout } = await exec('pdftotext', ['-raw', '-enc', 'UTF-8', pdf, '-'], options)
-    return stdout.split('\f')
-  } catch { /* PDFKit also ships with macOS, including machines without Poppler. */ }
-  if (process.platform !== 'darwin') return null
-  const reader = 'ObjC.import("PDFKit");function run(a){const d=$.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0]));return JSON.stringify(Array.from({length:Number(d.pageCount)},(_,i)=>ObjC.unwrap(d.pageAtIndex(i).string)||""))}'
-  try { return JSON.parse((await exec('/usr/bin/osascript', ['-l', 'JavaScript', '-e', reader, pdf], options)).stdout) }
-  catch { return null }
+const visible = text => text.normalize('NFKC').replace(/[\s\u00ad\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufffc]/gu, '')
+const displayText = text => visible(text).replace(/[“”]/gu, '"').replace(/[‘’]/gu, "'")
+
+// A theme can freeze or restart its slide counter. PDFKit locates isolated
+// numbers in the outer page margin. Without positions, accept explicit page
+// labels or the actual physical page number. Body and equation numerals stay exact.
+function pager(line, page, margin) {
+  const match = /^(?:(page)\s+)?(\d+)(?:\s*(\/|of)\s*(\d+))?$/i.exec(line.normalize('NFKC').trim())
+  if (!match || margin === null || (!margin && !match[1] && Number(match[2]) !== page)) return null
+  return `${margin || 'edge'}-${(match[1] || '').toLowerCase()}#${(match[3] || '').toLowerCase()}`
 }
 
-const visibleText = text => text.normalize('NFKC').replace(/[\s\u00ad\u200b\u202a-\u202e\u2066-\u2069]/gu, '')
+function compareSource(ref, act, sourcePage, targetPage) {
+  if (!act) return { match: false, reason: 'missing-target-page' }
+  if (ref.size && act.size && ref.size.some((v, i) => Math.abs(v - act.size[i]) > 0.02)) {
+    return { match: false, reason: 'page-size-changed', expectedSize: ref.size, actualSize: act.size }
+  }
+  const expected = visible(ref.text), rendered = visible(act.text)
+  if (!expected && !rendered) return { match: true, method: 'structure-only', detail: 'Both physical pages have no extractable text.' }
+  if (expected === rendered) return { match: true, method: 'page-text' }
+  const left = ref.text.trim().split(/\r\n?|\n/), right = act.text.trim().split(/\r\n?|\n/)
+  for (const edge of [0, -1]) {
+    const a = left.at(edge), b = right.at(edge)
+    if (!a || !b) continue
+    const style = pager(a, sourcePage, ref.margins?.at(edge))
+    if (style && style === pager(b, targetPage, act.margins?.at(edge))) {
+      if (edge === 0) { left.shift(); right.shift() } else { left.pop(); right.pop() }
+    }
+  }
+  const body = visible(left.join(''))
+  if (body && body === visible(right.join(''))) return { match: true, method: 'page-text-with-pagination' }
+  let offset = 0
+  while (offset < expected.length && expected[offset] === rendered[offset]) offset++
+  const from = Math.max(0, offset - 30), to = offset + 100
+  return { match: false, reason: !expected ? 'unexpected-text-on-empty-source-page' : !rendered ? 'missing-rendered-source-text' : 'source-page-text-changed',
+    offset, expectedSnippet: expected.slice(from, to), actualSnippet: rendered.slice(from, to) }
+}
 
-async function verifyJob({ output }) {
-  let build, pdf = null, engine, stages = []
+async function loadFrozen(output) {
+  const manifestBytes = await input(output, 'manifest.json', 8 * MiB)
+  const manifest = JSON.parse(manifestBytes)
+  if (manifest.version !== 2) throw new Error('This verifier needs manifest version 2. For an older job run its own verify.cjs.')
+  if (manifest.entry !== 'main.typ' || !Array.isArray(manifest.items) || !manifest.items.length || manifest.items.length > 500 || !Array.isArray(manifest.sources)) throw new Error('Invalid job manifest')
+  const composition = await input(output, manifest.composition)
+  if (sha(composition) !== manifest.compositionSha256) throw new Error('Frozen composition changed')
+  const selected = JSON.parse(composition).draft?.items
+  if (!Array.isArray(selected) || selected.length !== manifest.items.length) throw new Error('Manifest items differ from the frozen composition')
+  const sources = new Map(), files = new Map()
+  for (const source of manifest.sources) {
+    if (!/^source-[1-9]\d*$/.test(source.id) || sources.has(source.id) || source.snapshotDir !== `snapshots/${source.id}` || !Array.isArray(source.files)) throw new Error('Invalid frozen source identity')
+    relative(source.entry)
+    for (const f of source.files) files.set(`${source.snapshotDir}/${relative(f.path)}`, f.sha256)
+    if (!files.has(`${source.snapshotDir}/${source.entry}`)) throw new Error(`Entry is missing from ${source.id}`)
+    sources.set(source.id, source)
+  }
+  for (const [file, hash] of Object.entries(manifest.packages)) {
+    if (!/^(?:packages\/|package-variants\/source-[1-9]\d*\/)/.test(relative(file))) throw new Error(`Invalid frozen package path: ${file}`)
+    files.set(file, hash)
+  }
+  for (const [file, hash] of files) {
+    if (!HEX.test(hash) || await hashFile(output, file) !== hash) throw new Error(`Frozen dependency changed: ${file}`)
+  }
+  let stageCount = 0
+  for (const [i, item] of manifest.items.entries()) {
+    const row = selected[i], text = row.kind === 'text', source = sources.get(item.source)
+    if (!row.id || row.id !== item.compositionItemId || item.index !== i + 1 || text !== (item.kind === 'text')) throw new Error(`Frozen item order differs at item ${i + 1}`)
+    if (text) {
+      if (typeof row.text !== 'string' || !HEX.test(item.textMarker) || item.body !== 'main.typ') throw new Error(`Invalid frozen markup for item ${item.index}`)
+      stageCount++
+    } else {
+      if (!source || source.sourceId !== row.sourceId || source.revision !== row.revision || item.sourceId !== row.sourceId || item.revision !== row.revision || item.slideId !== row.slideId) throw new Error(`Frozen source differs at item ${item.index}`)
+      if (!Array.isArray(item.stages) || !item.stages.length || item.stages.some((s, j) => s.stage !== j + 1 || !Number.isSafeInteger(s.sourcePage) || s.sourcePage < 1)) throw new Error(`Invalid stages at item ${item.index}`)
+      stageCount += item.stages.length
+    }
+  }
+  if (stageCount > 2000) throw new Error('Too many selected stages')
+  return { manifest, selected, files, sources, manifestSha: sha(manifestBytes) }
+}
+
+async function reusableReport(job) {
   try {
-    output = await fs.realpath(output)
-    const manifest = JSON.parse(await input(output, 'manifest.json', 8 * 1024 * 1024))
-    if (manifest.version !== 1 || !Array.isArray(manifest.items) || manifest.items.length > 500 || !manifest.items.length) throw new Error('Invalid job manifest')
-    build = path.basename(await fs.mkdtemp(path.join(output, 'check-')))
-    // Older jobs store wrapper/body paths and have no separate frozen composition.
-    let composition
-    if (manifest.composition) {
-      const bytes = await input(output, manifest.composition)
-      if (sha(bytes) !== manifest.compositionSha256) throw new Error('Frozen composition changed')
-      composition = JSON.parse(bytes)
+    const receipt = JSON.parse(await input(job.output, RECEIPT, MiB))
+    if (receipt.context !== job.context || !/^check-[\w-]+\/report\.json$/.test(receipt.report)) return null
+    const bytes = await input(job.output, receipt.report)
+    if (sha(bytes) !== receipt.reportSha) return null
+    const result = JSON.parse(bytes)
+    if (result.inputFingerprint !== receipt.context || result.report !== receipt.report || result.pdf !== 'presentation.pdf' || !['complete', 'review'].includes(result.status)) return null
+    if (await hashFile(job.output, result.pdf, Infinity) !== result.pdfSha256) return null
+    for (const [file, hash] of Object.entries(result.dependencies)) {
+      if ((job.files.get(file) || await hashFile(job.output, file)) !== hash) return null
     }
-    const selected = composition?.draft?.items
-    if (selected?.some(item => item.kind === 'text') && (selected.length !== manifest.items.length || selected.some((row, i) => {
-      const item = manifest.items[i]
-      return row.id !== item.compositionItemId || item.index !== i + 1 || (row.kind === 'text') !== (item.kind === 'text')
-    }))) throw new Error('Manifest item order differs from the frozen composition')
-    const sourceStages = manifest.items.filter(item => item.kind !== 'text').flatMap(item => item.stages)
-    const textCount = manifest.items.filter(item => item.kind === 'text').length
-    if (sourceStages.length + textCount === 0 || sourceStages.length + textCount > 2000) throw new Error('Invalid stage count')
-    for (const source of manifest.sources) {
-      for (const f of source.files) if (sha(await input(output, `snapshots/${source.id}/${f.path}`)) !== f.sha256) throw new Error(`Source snapshot changed: ${source.id}/${f.path}`)
+    return { ...result, reused: true }
+  } catch { return null } // a missing or stale receipt always leads to a fresh check
+}
+
+async function textRanges(job) {
+  const indices = job.manifest.items.filter(item => item.kind === 'text').map(item => item.index)
+  if (!indices.length) return new Map()
+  // One batched layout query for both physical endpoints. It does not generate
+  // any pages, images, or additional target PDF. Physical page() ignores counters.
+  const probe = `${job.build}/text-ranges.typ`
+  const query = `#include "/main.typ"\n#context {\n  let locate(label-name) = {\n    let items = query(label(label-name))\n    if items.len() == 1 and items.first().func() == metadata { items.first().location().page() }\n  }\n  let values = (${indices.join(',')},).map(i => (i, locate("composer-start-" + str(i)), locate("composer-end-" + str(i))))\n  [#metadata(values)<composer-check-ranges>]\n}\n`
+  await fs.writeFile(path.join(job.output, probe), query, { flag: 'wx' })
+  const result = await runTypst(job, 'query', [probe, '<composer-check-ranges>', '--field', 'value', '--one'])
+  return new Map(JSON.parse(result.stdout).map(([i, first, last]) => [i, { first, last }]))
+}
+
+// Comments, drawing primitives, and spacing can legitimately emit no text.
+// Restrict this allowance to calls without content bodies or arbitrary nested code.
+function layoutOnly(text) {
+  const code = text.replace(/"(?:\\.|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, token => token.startsWith('"') ? '""' : '')
+  if (!code.trim()) return true
+  const simple = code.replace(/\b(?:rgb|cmyk|luma|hsl|oklab|oklch)\([^()\[\]{}#]*\)/g, 'color')
+  return /^(?:\s*#(?:rect|circle|ellipse|square|line|polygon|image|h|v|pagebreak|colbreak|parbreak)\s*\([^()\[\]{}#]*\)\s*)+$/.test(simple)
+}
+
+// Ordinary prose is checked against the PDF. For inline math the surrounding
+// prose must survive in order and each equation must contribute extracted text.
+// Arbitrary Typst code has no general string-to-glyph mapping.
+function compareAuthored(text, extracted) {
+  const rendered = displayText(extracted)
+  const structureOnly = { method: 'exact-markup-and-layout', structureOnly: true, pdfTextMatch: null }
+  if (text.trim() && !rendered && layoutOnly(text)) return structureOnly
+  const markup = /[#*_`\\<>@\[\]]|(?:^|\n)\s*(?:[-+=/]|\d+\.)\s|\/\//u
+  const literal = part => displayText(part.replace(/---/g, '—').replace(/--/g, '–').replace(/\.\.\./g, '…').replace(/~/g, ' '))
+  if (!text.includes('$') && !markup.test(text)) return { method: 'markup-and-pdf-prose', pdfTextMatch: rendered === literal(text) }
+  const parts = text.split('$')
+  if (parts.length > 1 && parts.length % 2 === 1 && parts.every((p, i) => i % 2 || !markup.test(p))) {
+    const hasGlyphs = eq => /[\p{L}\p{N}]/u.test(eq.replace(/\b(?:frac|binom|sqrt|root|overline|underline|hat|vec|cancel|lr)\b/g, '')) || /[+\-=*<>]/.test(eq)
+    let cursor = 0, checkedFormula = false
+    for (let i = 0; i < parts.length; i += 2) {
+      const prose = literal(parts[i])
+      const requireGlyph = i > 0 && hasGlyphs(parts[i - 1])
+      if (requireGlyph) checkedFormula = true
+      const from = cursor + (requireGlyph ? 1 : 0)
+      const at = i === parts.length - 1 ? rendered.length - prose.length : rendered.indexOf(prose, from)
+      if (at < from || (i === 0 && at !== 0) || !rendered.startsWith(prose, at)) return { method: 'markup-inline-math-and-pdf-prose', pdfTextMatch: false }
+      cursor = at + prose.length
     }
-    for (const [file, digest] of Object.entries(manifest.packages)) if (sha(await input(output, file)) !== digest) throw new Error(`Package snapshot changed: ${file}`)
-    for (const stage of sourceStages) if (sha(await input(output, stage.reference)) !== stage.sha256) throw new Error(`Reference changed: ${stage.reference}`)
-    await input(output, 'main.typ')
-    engine = (await typst(['--version'], output)).stdout.trim()
-    const compile = async (entry, out, options = []) => typst(['compile', '--root', '.', '--package-path', 'packages', '--package-cache-path', `${build}/cache`, '--diagnostic-format', 'short', ...options, entry, out], output)
-    const dependencyFile = `${build}/dependencies.json`
-    await compile('main.typ', `${build}/presentation.pdf`, ['--deps', dependencyFile])
-    const dependencies = JSON.parse(await input(output, dependencyFile, 8 * 1024 * 1024)).inputs
-    if (!Array.isArray(dependencies)) throw new Error('Typst did not report its dependency list')
-    const nonPortable = [], embeddedReferences = []
-    const stageHashes = new Set(sourceStages.map(stage => stage.sha256))
-    for (const file of dependencies) {
-      const rel = path.relative(output, await fs.realpath(path.resolve(output, file)))
-      if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || rel.startsWith(build + path.sep)) nonPortable.push(file)
-      else if (rel.startsWith('references' + path.sep) || (/\.svg$/i.test(rel) && stageHashes.has(sha(await input(output, rel.split(path.sep).join('/')))))) embeddedReferences.push(rel)
+    return !rendered && !checkedFormula ? structureOnly : { method: 'markup-inline-math-and-pdf-prose', pdfTextMatch: true }
+  }
+  return { method: 'markup-and-rendered-text-presence', pdfTextMatch: Boolean(rendered) }
+}
+
+function checkText(job, item, start, pages, range) {
+  const wanted = job.selected[item.index - 1].text
+  const begin = `// composer-text-begin ${item.textMarker}\n`, end = `\n// composer-text-end ${item.textMarker}\n`
+  const pos = job.main.indexOf(begin), stop = job.main.indexOf(end, pos + begin.length)
+  const literalMatch = pos >= 0 && (pos === 0 || job.main[pos - 1] === '\n') && stop >= 0 &&
+    job.main.indexOf(begin, pos + 1) < 0 && job.main.indexOf(end) === stop && job.main.indexOf(end, stop + 1) < 0 && job.main.slice(pos + begin.length, stop) === wanted
+  const { first = null, last = null } = range || {}
+  const located = Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first && last <= pages.length
+  const rendered = located ? compareAuthored(wanted, pages.slice(first - 1, last).map(p => p.text).join('\n')) : { pdfTextMatch: null }
+  const reason = !located ? 'missing-or-ambiguous-text-markers' : first !== start ? 'text-page-order' : !literalMatch ? 'editable-markup-changed' : rendered.pdfTextMatch !== true && !rendered.structureOnly ? 'rendered-authored-text-changed' : null
+  return { index: item.index, compositionItemId: item.compositionItemId, firstPage: first, lastPage: last, pageCount: located ? last - first + 1 : 1, literalMatch, ...rendered, match: !reason, reason }
+}
+
+async function baseline(job, source, numbers, extractor) {
+  const key = digest([job.environment, source, job.manifest.packages, numbers, extractor])
+  const cache = `.composer-baseline-${key}.json`
+  try {
+    const record = JSON.parse(await input(job.output, cache, 128 * MiB))
+    if (record.key === key && Array.isArray(record.pages) && record.pages.length === numbers.length && digest(record.pages) === record.checksum) return { pages: record.pages, cached: true }
+  } catch { /* rebuild unreadable or interrupted caches */ }
+  if (source.external?.length) throw new Error(`The source has ${source.external.length} external dependencies outside its frozen project.`)
+  if (source.engine && source.engine !== job.engine) throw new Error(`Frozen source requires ${source.engine}; current engine is ${job.engine}.`)
+  let packages = 'packages'
+  const variantPrefix = `package-variants/${source.id}/`
+  if (Object.keys(job.manifest.packages).some(x => x.startsWith(variantPrefix))) {
+    packages = `${job.build}/packages-${source.id}`
+    const overlay = new Map()
+    for (const loc of Object.keys(job.manifest.packages)) if (loc.startsWith('packages/')) overlay.set(loc.slice(9), loc)
+    for (const loc of Object.keys(job.manifest.packages)) if (loc.startsWith(variantPrefix)) overlay.set(loc.slice(variantPrefix.length), loc)
+    for (const [rel, loc] of overlay) {
+      const dest = path.join(job.output, packages, rel)
+      await fs.mkdir(path.dirname(dest), { recursive: true })
+      await fs.copyFile(path.join(job.output, loc), dest)
     }
-    // Keep an immutable per-check PDF and atomically publish the latest successful build.
-    const latest = path.join(output, 'presentation.pdf')
-    const staged = path.join(output, build, 'publish.pdf')
-    await fs.copyFile(path.join(output, build, 'presentation.pdf'), staged)
-    await fs.rename(staged, latest)
-    pdf = 'presentation.pdf'
-    await compile('main.typ', `${build}/actual-{p}.svg`)
-    const actual = (await fs.readdir(path.join(output, build))).map(name => /^actual-(\d+)\.svg$/.exec(name)).filter(Boolean).sort((a, b) => Number(a[1]) - Number(b[1]))
-    const ranges = await textRanges(output, build, manifest.items, composition)
-    const extracted = textCount ? await pdfPageText(latest) : null
-    const expected = [], textChecks = []
-    for (const item of manifest.items) {
-      if (item.kind !== 'text') {
-        for (const stage of item.stages) expected.push({ index: item.index, title: item.title, source: item.source, slideId: item.slideId,
-          compositionItemId: item.compositionItemId, snapshotFile: item.snapshotFile, anchor: item.anchor, wrapper: item.wrapper, body: item.body, ...stage })
-        continue
-      }
-      const target = composition.draft.items[item.index - 1].text
-      const { literal, first, last } = ranges.get(item.index)
-      const located = Number.isInteger(first) && Number.isInteger(last) && first > 0 && last >= first && last <= actual.length
-      const start = expected.length + 1
-      let pageCount = located ? last - first + 1 : 1
-      if (!first && !last) {
-        // A deleted item may leave no physical page at all. Keep the following
-        // item at its observed position when its start can be identified.
-        const next = manifest.items[item.index]
-        const nextReference = next?.stages?.[0]
-        if (start > actual.length || ranges.get(next?.index)?.first === start ||
-            (nextReference && sha(await input(output, `${build}/${actual[start - 1][0]}`)) === nextReference.sha256)) pageCount = 0
-      }
-      const ordered = located && first === start
-      const wanted = visibleText(target)
-      const rendered = extracted && located ? visibleText(extracted.slice(first - 1, last).join('')) : null
-      const pdfMatch = rendered === null ? null : wanted ? rendered.includes(wanted) : rendered === ''
-      let match = ordered && literal && pdfMatch !== false
-      const method = extracted ? 'literal-body-and-pdf-text' : 'literal-body-and-svg-glyphs'
-      let reason = !located ? 'missing-text-range' : !ordered ? 'text-page-order' : !literal ? 'literal-text-changed' : pdfMatch === false ? 'rendered-text-changed' : undefined
-      if (match && !extracted && wanted) {
-        let glyphs = false
-        for (let p = first - 1; p < last && !glyphs; p++) glyphs = (await input(output, `${build}/${actual[p][0]}`)).includes('class="typst-text"')
-        if (!glyphs) { match = false; reason = 'no-rendered-text' }
-      }
-      textChecks.push({ index: item.index, compositionItemId: item.compositionItemId, firstPage: first, lastPage: last, literalMatch: literal, pdfTextMatch: pdfMatch, method, match, reason })
-      for (let j = 0; j < pageCount; j++) expected.push({ kind: 'text', index: item.index, compositionItemId: item.compositionItemId, stage: j + 1, method, match, reason })
+  }
+  const pdf = `${job.build}/${source.id}.pdf`
+  // Typst drops the PDF structure tree for --pages subsets. Keep the same
+  // tagged reading order as the target, including figures and inline math.
+  const args = ['--deps', '-', `${source.snapshotDir}/${source.entry}`, pdf]
+  const { stdout } = await runTypst(job, 'compile', args, source.snapshotDir, packages)
+  for (const dep of depsOf(stdout)) {
+    const absolute = path.resolve(job.output, dep)
+    const rel = path.relative(job.output, absolute).split(path.sep).join('/')
+    const overlay = packages !== 'packages' && rel.startsWith(packages + '/')
+    const frozen = job.files.has(rel) && (rel.startsWith(`${source.snapshotDir}/`) || rel.startsWith('packages/'))
+    if ((!overlay && !frozen) || await fs.realpath(absolute) !== absolute) throw new Error(`Original source read a dependency outside its frozen inputs: ${dep}`)
+    if (!overlay && (await fs.stat(absolute)).ctimeMs > job.started + 1) throw new Error(`Frozen dependency changed during verification: ${rel}. Run the check again.`)
+  }
+  const { pages } = await extractPdf(path.join(job.output, pdf), extractor, numbers)
+  if (pages.length !== numbers.length) throw new Error(`Requested original physical pages ${numbers.join(',')}; extracted ${pages.length} pages.`)
+  await publishJson(job, cache, { key, checksum: digest(pages), pages })
+  return { pages, cached: false }
+}
+
+function brief(result) {
+  const failures = [
+    ...(result.sourceErrors || []).map(e => `${e.source}: ${e.message}`),
+    ...(result.textChecks || []).filter(s => !s.match).map(s => `item ${s.index}: ${s.reason}`),
+    ...(result.stages || []).filter(s => s.kind !== 'text' && !s.match).map(s => `page ${s.expectedPage}, ${s.source} p${s.sourcePage}: ${s.reason}`),
+  ]
+  return { status: result.status, message: result.message.slice(0, 1200), pdf: result.pdf, report: result.report,
+    ...(failures.length ? { mismatches: failures.slice(0, 5).map(x => x.slice(0, 280)) } : {}) }
+}
+
+async function verifyJob({ output, reuse = true }) {
+  const job = { output, started: Date.now() }, result = { stages: [], textChecks: [], sourceErrors: [], pdf: null, report: null }
+  try {
+    job.output = await fs.realpath(output)
+    Object.assign(job, await loadFrozen(job.output), await typstBin(job.output))
+    const mainBytes = await input(job.output, 'main.typ')
+    job.main = mainBytes.toString('utf8')
+    result.engine = job.engine
+    // The installed Host and standalone CLI validate the same verifier revision.
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(TYPST_(FONT_PATHS|IGNORE_SYSTEM_FONTS|IGNORE_EMBEDDED_FONTS|FEATURES)|SOURCE_DATE_EPOCH|TZ)$/.test(key)).sort())
+    job.environment = digest([sha(await fs.readFile(__filename)), job.engine, process.platform, os.release(), env, new Date().toLocaleDateString('en-CA')])
+    job.context = digest([job.environment, job.manifestSha, sha(mainBytes)])
+    if (reuse) {
+      const previous = await reusableReport(job)
+      if (previous) return previous
     }
-    const checkImages = [], rasterStages = []
-    for (const [i, src] of expected.entries()) {
-      const { sha256, ...meta } = src
-      const stage = { match: false, ...meta, expectedPage: i + 1, actual: actual[i] ? `${build}/${actual[i][0]}` : null }
-      stages.push(stage)
-      if (!stage.actual) { stage.match = false; stage.reason = 'missing-stage'; continue }
-      if (stage.kind === 'text') continue
-      const svg = await input(output, stage.actual)
-      if (sha(svg) === sha256) { Object.assign(stage, { match: true, method: 'identical-svg' }); continue }
-      const original = await input(output, stage.reference)
-      if (geometry(svg) !== geometry(original)) { stage.reason = 'page-geometry'; stage.expectedGeometry = geometry(original); stage.actualGeometry = geometry(svg); continue }
-      // Rasterizing both SVGs through the same Typst version removes harmless
-      // serialization and glyph-ID differences. Strict pixel comparison still
-      // reports changes to counters, equations, layout and subtle glyphs.
-      checkImages.push(stage.reference, stage.actual)
-      rasterStages.push(stage)
+    job.build = path.basename(await fs.mkdtemp(path.join(job.output, 'check-')))
+    result.report = `${job.build}/report.json`
+    result.inputFingerprint = job.context
+    const checkedPdf = `${job.build}/presentation.pdf`
+    const compiled = await runTypst(job, 'compile', ['--deps', '-', 'main.typ', checkedPdf])
+    const deps = Object.create(null), nonPortable = []
+    for (const dep of depsOf(compiled.stdout)) {
+      const absolute = path.resolve(job.output, dep)
+      const rel = path.relative(job.output, absolute).split(path.sep).join('/')
+      if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('../') || /^check-[^/]+\//.test(rel) || await fs.realpath(absolute) !== absolute) { nonPortable.push(dep); continue }
+      const stat = await fs.stat(absolute)
+      if (stat.ctimeMs > job.started + 1) throw new Error(`Input changed during target compilation: ${rel}. Run the check again.`)
+      deps[rel] = job.files.get(rel) || await hashFile(job.output, rel)
     }
-    if (checkImages.length) {
-      // Bound each compiler invocation even when many distinct files differ.
-      for (let offset = 0; offset < checkImages.length; offset += 40) {
-        const images = checkImages.slice(offset, offset + 40)
-        const content = images.map(file => `#image(${JSON.stringify('/' + file)})`).join('\n#pagebreak()\n')
-        const doc = `${build}/raster-${offset}.typ`
-        await fs.writeFile(path.join(output, doc), `#set page(width: auto, height: auto, margin: 0pt)\n${content}\n`, { flag: 'wx' })
-        await compile(doc, `${build}/raster-${offset}-{p}.png`, ['--ppi', '96'])
-        for (let j = 0; j < images.length; j += 2) {
-          const [a, b] = await Promise.all([1, 2].map(n => input(output, `${build}/raster-${offset}-${j + n}.png`)))
-          Object.assign(rasterStages[(offset + j) / 2], compareRaster(a, b))
+    if (deps['main.typ'] !== sha(mainBytes)) throw new Error('main.typ changed during verification. Run the check again.')
+    result.dependencies = deps
+    result.nonPortable = nonPortable
+    const referenceHashes = new Set(job.manifest.items.flatMap(item => item.stages || []).map(stage => stage.sha256).filter(hash => HEX.test(hash)))
+    result.embeddedReferences = Object.entries(deps).filter(([file, hash]) => file.startsWith('references/') || referenceHashes.has(hash)).map(([file]) => file)
+    if (compiled.stderr.trim()) result.compileDiagnostics = compiled.stderr.trim().slice(0, 12000)
+    result.pdfSha256 = await hashFile(job.output, checkedPdf, Infinity)
+    const staged = path.join(job.output, job.build, 'publish.pdf')
+    await fs.copyFile(path.join(job.output, checkedPdf), staged)
+    await fs.rename(staged, path.join(job.output, 'presentation.pdf'))
+    result.pdf = 'presentation.pdf'
+    result.checkedPdf = checkedPdf
+    const { pages, method } = await extractPdf(path.join(job.output, checkedPdf))
+    result.extractor = method
+    result.actualStages = pages.length
+    const ranges = await textRanges(job)
+    const baselines = new Map()
+    result.baselines = []
+    for (const source of job.sources.values()) {
+      const numbers = [...new Set(job.manifest.items.filter(item => item.source === source.id).flatMap(item => item.stages.map(s => s.sourcePage)))].sort((a, b) => a - b)
+      if (!numbers.length) continue
+      try {
+        const found = await baseline(job, source, numbers, method)
+        baselines.set(source.id, new Map(numbers.map((n, i) => [n, found.pages[i]])))
+        result.baselines.push({ source: source.id, originalPages: numbers, cached: found.cached })
+      } catch (err) { result.sourceErrors.push({ source: source.id, message: err.message }) }
+    }
+    for (const item of job.manifest.items) {
+      const first = result.stages.length + 1
+      const base = { index: item.index, compositionItemId: item.compositionItemId }
+      if (item.kind === 'text') {
+        const check = checkText(job, item, first, pages, ranges.get(item.index))
+        result.textChecks.push(check)
+        for (let j = 0; j < check.pageCount; j++) result.stages.push({ ...base, kind: 'text', stage: j + 1, expectedPage: first + j, match: check.match, method: check.method, reason: check.reason })
+      } else {
+        for (const stage of item.stages) {
+          const expectedPage = result.stages.length + 1
+          const ref = baselines.get(item.source)?.get(stage.sourcePage)
+          const check = ref ? compareSource(ref, pages[expectedPage - 1], stage.sourcePage, expectedPage) : { match: false, reason: 'source-baseline-unavailable' }
+          result.stages.push({ ...base, ...stage, kind: 'source', source: item.source, slideId: item.slideId, expectedPage, ...check })
         }
       }
     }
-    const extras = actual.slice(expected.length).map(m => `${build}/${m[0]}`)
-    const differences = stages.filter(s => !s.match).length
-    const status = differences || textChecks.some(check => !check.match) || extras.length || nonPortable.length || embeddedReferences.length ? 'review' : 'complete'
-    let message = status === 'complete' ? `All ${expected.length} stages match.` : `${differences} of ${expected.length} expected stages differ or are missing; ${extras.length} extra stages.`
-    if (textCount) {
-      const matchingSources = stages.filter(s => s.kind !== 'text' && s.match).length
-      const matchingText = textChecks.filter(check => check.match).length
-      const sourceMessage = sourceStages.length ? `${matchingSources}/${sourceStages.length} source stages match. ` : ''
-      message = `${sourceMessage}${matchingText}/${textCount} text items verified. ${actual.length} rendered pages, ${extras.length} extra.`
-    }
-    if (nonPortable.length) message += ` ${nonPortable.length} dependencies must be supplied locally for independent compilation.`
-    if (embeddedReferences.length) message += ` Full-stage references are embedded in the presentation; review source editability.`
-    return await save({ status, message, expectedStages: expected.length, actualStages: actual.length, ...(textCount ? { sourceStages: sourceStages.length, textChecks } : {}), extras, nonPortable, embeddedReferences })
-  } catch (e) {
-    return await save({ status: 'error', message: e.message })
+    result.expectedStages = result.stages.length
+    result.extraPages = Math.max(0, result.actualStages - result.expectedStages)
+    const sourceStages = result.stages.filter(x => x.kind === 'source')
+    result.sourceStages = sourceStages.length
+    result.structuralOnly = sourceStages.filter(x => x.method === 'structure-only').length
+    const matches = sourceStages.filter(x => x.match).length - result.structuralOnly
+    const textMatches = result.textChecks.filter(x => x.match).length
+    result.markupOnly = result.textChecks.filter(x => x.match && x.structureOnly).length
+    result.status = result.stages.every(s => s.match) && result.actualStages === result.expectedStages && !nonPortable.length && !result.embeddedReferences.length ? 'complete' : 'review'
+    result.message = `${result.actualStages}/${result.expectedStages} physical pages. Source stages: ${matches} text-matched, ${result.structuralOnly} structure-only, ${sourceStages.length - matches - result.structuralOnly} unverified or different. Authored items: ${textMatches}/${result.textChecks.length} verified.`
+    if (result.markupOnly) result.message += ` ${result.markupOnly} authored item(s) verified by markup and physical range only.`
+    if (result.embeddedReferences.length) result.message += ` ${result.embeddedReferences.length} full reference stage(s) embedded in target dependencies.`
+    if (nonPortable.length) result.message += ` ${nonPortable.length} dependencies outside the portable project (see report).`
+    if (result.sourceErrors.length) result.message += ` ${result.sourceErrors.length} original source baseline(s) unavailable.`
+  } catch (err) {
+    result.status = 'error'
+    result.message = err.message
   }
-  async function save(result) {
-    const report = build ? `${build}/report.json` : null
-    const value = { ...result, pdf, report, engine, stages }
-    if (report) {
-      try { await fs.writeFile(path.join(output, report), JSON.stringify(value, null, 2) + '\n', { flag: 'wx' }) }
-      catch (e) { return { ...value, status: 'error', message: `${value.message} Unable to write report: ${e.message}`, report: null } }
+  try {
+    if (!job.build) {
+      job.build = path.basename(await fs.mkdtemp(path.join(job.output, 'check-')))
+      result.report = `${job.build}/report.json`
     }
-    return value
-  }
+    const bytes = JSON.stringify(result, null, 2) + '\n'
+    await fs.writeFile(path.join(job.output, result.report), bytes, { flag: 'wx' })
+    if (result.status !== 'error' && !result.nonPortable.length && !result.sourceErrors.length) {
+      await publishJson(job, RECEIPT, { context: job.context, report: result.report, reportSha: sha(bytes) })
+    }
+  } catch (err) { return { ...result, status: 'error', message: `${result.message} Could not publish verification: ${err.message}` } }
+  return result
 }
 
 module.exports = { verifyJob }
-if (require.main === module) verifyJob({ output: __dirname }).then(result => {
-  console.log(JSON.stringify(result, null, 2))
+if (require.main === module) verifyJob({ output: __dirname, reuse: false }).then(result => {
+  console.log(JSON.stringify(brief(result), null, 2))
   process.exitCode = ({ complete: 0, review: 2, error: 1 })[result.status]
 })
