@@ -63,7 +63,7 @@
 .tc-stagegrid figcaption { font-size:11px; color:var(--tc-muted) }
 .tc-stagegrid .tc-thumb { border:1px solid var(--tc-line); border-radius:4px }
 .tc-empty { text-align:center; color:var(--tc-muted); display:grid; justify-items:center; gap:10px; margin:22px auto; max-width:28em; padding:15px; font-size:13px }
-.tc-drop-empty { margin:2px 0; padding:30px 16px; border:1px dashed var(--tc-line); border-radius:10px }
+.tc-drop-empty { max-width:none; margin:2px 0; padding:30px 16px; border:1px dashed var(--tc-line); border-radius:10px }
 .tc-target-controls { padding:0 12px 5px; display:grid; gap:5px }
 .tc-count { padding-top:4px }
 .tc-sequence { padding-top:4px; display:flex; flex-direction:column }
