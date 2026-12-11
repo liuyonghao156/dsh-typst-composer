@@ -553,7 +553,7 @@ var typstComposer = (() => {
     grip: "M8 6h1m6 0h1M8 12h1m6 0h1M8 18h1m6 0h1",
     text: "M4 7V4h16v3 M12 4v16 M8 20h8",
     thumbnail: "M3 4h7v6H3z M14 4h7v6h-7z M3 14h7v6H3z M14 14h7v6h-7z",
-    insertPage: "M13 3H5v18h13V9 M18 2v7 M14.5 5.5h7",
+    insertPage: "M10 3H5v18h13V14 M18 2v7 M14.5 5.5h7",
     copy: "M8 7h12v14H8z M16 3H4v14",
     paste: "M8 5H5v16h14V5h-3 M9 3h6v4H9z M8 11h8m-8 4h6",
     expand: "M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6",
