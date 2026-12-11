@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 # Typst Composer
 
 A DeepSeek Harness Web plugin for composing Typst slide decks from live slide previews.
