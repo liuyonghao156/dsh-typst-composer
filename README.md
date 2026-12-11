@@ -6,6 +6,8 @@ Open Typst decks side by side, preview slides and their reveal stages as SVG, ar
 pages into a new sequence, add your own text slides, and dispatch an agent that turns that
 composition into a self-contained, editable Typst project.
 
+![Typst Composer in DeepSeek Harness with two source decks, a target sequence, and an editable text slide](docs/composer.png)
+
 ## Features
 
 - Two source panes with tabs, so two decks (or more) can be compared side by side
@@ -17,6 +19,12 @@ composition into a self-contained, editable Typst project.
 - Draggable column widths; drafts autosave and reopen with the workspace
 - Generation runs on the model you choose, or follows the current session's model
 - Every generated deck ships with an independent structural verifier
+
+## Thumbnail view
+
+Select multiple slides and drag them together to reorder the deck.
+
+![Thumbnail view of a seven-slide deck with two slides selected and the Insert, Copy, Paste, and Delete controls visible](docs/thumbnail-view.png)
 
 ## Installation
 
